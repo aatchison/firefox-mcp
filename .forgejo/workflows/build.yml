@@ -1,0 +1,190 @@
+# Forgejo Actions workflow: build and push firefox-mcp image.
+#
+# Triggers on changes to the Dockerfile, build script, or this workflow file.
+# Also exposes workflow_dispatch so an operator can kick off a rebuild manually.
+#
+# Image is pushed to the in-cluster Forgejo registry over the cluster-internal
+# Service URL (forgejo-http.forgejo.svc:3000) to avoid paying Cloudflare
+# tunnel egress for large layer blobs.
+#
+# Cosign signing is keyless via sigstore. The runner must have id-token: write
+# so it can obtain an OIDC token from Forgejo's token endpoint; cosign uses
+# that token to obtain a short-lived certificate from Fulcio and records the
+# signature in Rekor.
+#
+# TODO (post-first-build): pin the upstream firefox-devtools-mcp to a specific
+#   tag or commit SHA once we settle on a release. Right now we clone HEAD of
+#   main for speed; add --branch <tag> once the project starts tagging releases.
+#
+# TODO (commit-back step): The "update deployment manifest" step needs a Forgejo
+#   PAT with contents:write scope stored as a repo secret (FORGEJO_PAT). Until
+#   that is set up, the step is skipped and the operator updates the manifest
+#   manually:
+#
+#     # After the build completes, note the image digest from the job summary.
+#     # Then update the manifest:
+#     IMAGE="forgejo-http.forgejo.svc:3000/aatchison/firefox-mcp:<sha>"
+#     sed -i "s|image: .*firefox-mcp.*|image: ${IMAGE}|" k8s/deployment.yaml
+#     git commit -am "chore: pin firefox-mcp to ${IMAGE}"
+#     git push
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "Dockerfile"
+      - "build.sh"
+      - ".forgejo/workflows/build.yml"
+  workflow_dispatch: {}
+
+permissions:
+  id-token: write      # required for cosign keyless OIDC signing
+  contents: write      # required for the optional commit-back step
+  packages: write      # required to push to the Forgejo OCI registry
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+
+    # Internal registry URL — avoids Cloudflare tunnel egress for blob pushes.
+    env:
+      REGISTRY: forgejo-http.forgejo.svc:3000
+      IMAGE_REPO: forgejo-http.forgejo.svc:3000/aatchison/firefox-mcp
+
+    steps:
+      # ── Step 1: Clone upstream firefox-devtools-mcp ────────────────────────
+      # TODO: pin to a stable tag once the upstream project starts tagging
+      # releases, e.g. `--branch v0.x.y`. Tracking HEAD of main means we get
+      # upstream fixes automatically but breaks are also automatic.
+      - name: Clone upstream firefox-devtools-mcp
+        run: |
+          git clone --depth 1 https://github.com/mozilla/firefox-devtools-mcp src
+          echo "upstream_sha=$(git -C src rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      # ── Step 2: Copy our custom Dockerfile into the build context ──────────
+      - name: Checkout this repository to get our Dockerfile
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Copy custom Dockerfile into build context
+        run: |
+          cp repo/Dockerfile src/Dockerfile.k8s
+
+      # ── Step 3: Set up Docker Buildx and log in to in-cluster registry ─────
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          # Use the shared dind daemon so we don't need a privileged sidecar.
+          # The runner configmap sets DOCKER_HOST=tcp://shared-dind.forgejo.svc:2375
+          # which is inherited by the workflow container. Buildx picks it up.
+          driver: docker
+
+      - name: Log in to in-cluster Forgejo registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.REGISTRY_USER }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      # ── Step 4: Compute image tags ─────────────────────────────────────────
+      - name: Compute tags
+        id: tags
+        run: |
+          SHORT_SHA="${{ github.sha }}"
+          SHORT_SHA="${SHORT_SHA:0:7}"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "tag_sha=${IMAGE_REPO}:${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "tag_latest=${IMAGE_REPO}:latest" >> "$GITHUB_OUTPUT"
+
+      # ── Step 5: Build and push ─────────────────────────────────────────────
+      - name: Build and push image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: src
+          file: src/Dockerfile.k8s
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.tags.outputs.tag_sha }}
+            ${{ steps.tags.outputs.tag_latest }}
+          # Inline cache so incremental builds are fast even though we
+          # clone a fresh upstream checkout each time. The layer cache
+          # lives in the registry alongside the image.
+          cache-from: type=registry,ref=${{ env.IMAGE_REPO }}:buildcache
+          cache-to: type=registry,ref=${{ env.IMAGE_REPO }}:buildcache,mode=max
+
+      # ── Step 6: Resolve the pushed digest and expose it as a step output ───
+      - name: Resolve and record image digest
+        id: digest
+        run: |
+          DIGEST="${{ steps.build.outputs.digest }}"
+          echo "image_digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "### Built image" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Tag | Value |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|-----|-------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| SHA tag | \`${{ steps.tags.outputs.tag_sha }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Latest tag | \`${{ steps.tags.outputs.tag_latest }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Digest | \`${DIGEST}\` |" >> "$GITHUB_STEP_SUMMARY"
+
+      # ── Step 7: Cosign keyless signing via sigstore ────────────────────────
+      # cosign uses the OIDC token from Forgejo (id-token: write above) to
+      # obtain a short-lived Fulcio certificate. The signature is recorded in
+      # Rekor for transparency. Verify with:
+      #   cosign verify \
+      #     --certificate-identity-regexp '^https://forgejo\.atchison\.io/aatchison/firefox-mcp/.*' \
+      #     --certificate-oidc-issuer 'https://forgejo.atchison.io' \
+      #     forgejo-http.forgejo.svc:3000/aatchison/firefox-mcp@<digest>
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign image with cosign (keyless)
+        env:
+          COSIGN_EXPERIMENTAL: "1"
+        run: |
+          IMAGE_REF="${{ steps.tags.outputs.tag_sha }}@${{ steps.digest.outputs.image_digest }}"
+          cosign sign --yes "${IMAGE_REF}"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Cosign signature recorded" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Signed: \`${IMAGE_REF}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Verify with:" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "cosign verify \\" >> "$GITHUB_STEP_SUMMARY"
+          echo "  --certificate-identity-regexp '^https://forgejo\\.atchison\\.io/aatchison/firefox-mcp/.*' \\" >> "$GITHUB_STEP_SUMMARY"
+          echo "  --certificate-oidc-issuer 'https://forgejo.atchison.io' \\" >> "$GITHUB_STEP_SUMMARY"
+          echo "  ${{ steps.tags.outputs.tag_sha }}@${{ steps.digest.outputs.image_digest }}" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      # ── Step 8 (optional / skippable): Patch deployment manifest ───────────
+      # Requires FORGEJO_PAT secret (Personal Access Token with contents:write).
+      # If the secret is absent the step is skipped safely; operator applies
+      # the patch manually (see TODO comment at the top of this file).
+      - name: Patch deployment manifest and push (requires FORGEJO_PAT)
+        if: ${{ secrets.FORGEJO_PAT != '' }}
+        env:
+          FORGEJO_PAT: ${{ secrets.FORGEJO_PAT }}
+        run: |
+          SHORT_SHA="${{ steps.tags.outputs.short_sha }}"
+          DIGEST="${{ steps.digest.outputs.image_digest }}"
+          NEW_IMAGE="${{ env.IMAGE_REPO }}:${SHORT_SHA}@${DIGEST}"
+
+          cd repo
+          git config user.name  "Forgejo Actions"
+          git config user.email "actions@forgejo.atchison.io"
+
+          # Update the image line in the deployment manifest.
+          sed -i "s|image: .*firefox-mcp.*|          image: ${NEW_IMAGE}|" \
+            k8s/deployment.yaml
+
+          git add k8s/deployment.yaml
+          git commit -m "chore: pin image to ${SHORT_SHA}@${DIGEST:0:19}…
+
+          Built by workflow run ${{ github.run_id }} on $(date -u +%Y-%m-%dT%H:%M:%SZ).
+          Upstream firefox-devtools-mcp: ${{ env.upstream_sha }}"
+
+          git push "https://x-access-token:${FORGEJO_PAT}@forgejo.atchison.io/aatchison/firefox-mcp.git" HEAD:main

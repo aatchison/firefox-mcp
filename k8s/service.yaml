@@ -1,0 +1,22 @@
+# ClusterIP for in-cluster MCP clients.
+# Agents reach the Firefox DevTools MCP server at:
+#   http://firefox-devtools-pool.browser-harness.svc:3000/mcp   (Streamable-HTTP)
+#   http://firefox-devtools-pool.browser-harness.svc:3000/sse   (SSE — legacy)
+#
+# To expose externally (e.g. for local development), add an Ingress with
+# WebSocket support, or use: kubectl port-forward svc/firefox-devtools-pool 3000:3000 -n browser-harness
+apiVersion: v1
+kind: Service
+metadata:
+  name: firefox-devtools-pool
+  namespace: browser-harness
+  labels:
+    app.kubernetes.io/name: firefox-devtools-pool
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: firefox-devtools-pool
+  ports:
+    - port: 3000
+      targetPort: 3000
+      name: mcp-http

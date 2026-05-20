@@ -1,0 +1,122 @@
+# Firefox DevTools MCP pool — headless Firefox with HTTP/SSE MCP bridge.
+#
+# Each pod runs:
+#   - firefox-devtools-mcp (Node 22 + Firefox ESR launched via geckodriver)
+#   - supergateway wrapper that exposes the stdio MCP server over HTTP/SSE
+#
+# Agents connect to: http://firefox-devtools-pool.browser-harness.svc:3000
+#   SSE transport     → GET  /sse  (then POST /message)
+#   Streamable-HTTP   → POST /mcp          (preferred; MCP SDK ≥1.x)
+#
+# NOTE: firefox-devtools-mcp launches its own headless Firefox per-session.
+# Unlike the chromium browser-pool (one Chrome per pod, many clients sharing
+# a CDP socket), each MCP session owns its own browser process.  Keep
+# replicas low (1-2) unless you need isolated parallel sessions.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: firefox-devtools-pool
+  namespace: browser-harness
+  labels:
+    app.kubernetes.io/name: firefox-devtools-pool
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: firefox-devtools-pool
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: firefox-devtools-pool
+    spec:
+      # geckodriver/Firefox write to /tmp and ~/.firefox-devtools-mcp
+      # No extra volumes are needed unless you want persistent profiles.
+      containers:
+        - name: firefox-mcp
+          # Built by .forgejo/workflows/build.yml (in this repo) and pushed to
+          # the in-cluster Forgejo registry. The Actions workflow signs the
+          # image keyless via cosign + sigstore on every push to main.
+          #
+          # Registry path uses the node-IP NodePort (192.168.122.78:30300)
+          # rather than the in-cluster Service DNS
+          # (forgejo-http.forgejo.svc:3000) because containerd's hosts.toml
+          # only has anonymous-pull creds configured for the NodePort path.
+          # Pulls via the Service DNS return 401 UNAUTHORIZED. The chromium
+          # `browser-pool` and `toil-tracker` deployments use the same
+          # convention.
+          #
+          # TODO: digest-pin once the first build lands. Until then :latest
+          # resolves to whatever the most recent Actions build produced.
+          # The workflow's optional commit-back step will update this line
+          # automatically once FORGEJO_PAT is configured.
+          image: 192.168.122.78:30300/aatchison/firefox-mcp:latest
+
+          env:
+            - name: FIREFOX_HEADLESS
+              value: "true"
+            - name: GATEWAY_PORT
+              value: "3000"
+            # Pass extra firefox-devtools-mcp flags here if needed, e.g.:
+            #   "--viewport 1280x720 --accept-insecure-certs"
+            - name: MCP_EXTRA_ARGS
+              value: ""
+
+          ports:
+            - containerPort: 3000
+              name: mcp-http
+
+          # Firefox + geckodriver write to /tmp; ensure enough ephemeral storage.
+          # /dev/shm is NOT required by Firefox headless (unlike Chromium), but
+          # giving it extra tmpfs space helps with large-page rendering.
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: dshm
+              mountPath: /dev/shm
+
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 3000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 3000
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+
+          resources:
+            requests:
+              cpu: 300m
+              # Firefox ESR uses more memory than headless Chromium; 700 Mi floor.
+              memory: 700Mi
+            limits:
+              # F8 right-size: 800m / 1.5Gi (was 1500m / 3Gi). Firefox
+              # ESR + geckodriver observed peak: ~500m CPU / ~1.1Gi RAM
+              # per session. New limits give ~1.6× CPU and ~1.4× RAM
+              # headroom while halving the worst-case reservation.
+              cpu: 800m
+              memory: 1500Mi
+
+          # securityContext: gecko/Firefox inside k8s needs no special
+          # capabilities.  The image already runs as uid 1001 (nodejs).
+          # If your cluster PSP/PSA blocks non-root, set runAsUser: 1001.
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false   # Firefox writes temp profile files
+            runAsNonRoot: true
+            runAsUser: 1001
+
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 256Mi
