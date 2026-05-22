@@ -112,11 +112,13 @@ jobs:
           tags: |
             ${{ steps.tags.outputs.tag_sha }}
             ${{ steps.tags.outputs.tag_latest }}
-          # Inline cache so incremental builds are fast even though we
-          # clone a fresh upstream checkout each time. The layer cache
-          # lives in the registry alongside the image.
-          cache-from: type=registry,ref=${{ env.IMAGE_REPO }}:buildcache
-          cache-to: type=registry,ref=${{ env.IMAGE_REPO }}:buildcache,mode=max
+          # NOTE: registry cache-from/cache-to removed in #117 — the
+          # setup-buildx-action step uses driver: docker, which does
+          # not support cache export. Switching to docker-container
+          # would re-enable caching but adds a buildkit container to
+          # the runner. Cold builds only is acceptable for this
+          # single-image rebuild workflow that runs only when
+          # Dockerfile/build.sh/build.yml changes.
 
       # ── Step 6: Resolve the pushed digest and expose it as a step output ───
       - name: Resolve and record image digest
