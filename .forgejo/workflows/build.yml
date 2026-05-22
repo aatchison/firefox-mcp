@@ -16,10 +16,12 @@
 #   tag or commit SHA once we settle on a release. Right now we clone HEAD of
 #   main for speed; add --branch <tag> once the project starts tagging releases.
 #
-# TODO (commit-back step): The "update deployment manifest" step needs a Forgejo
-#   PAT with contents:write scope stored as a repo secret (FORGEJO_PAT). Until
-#   that is set up, the step is skipped and the operator updates the manifest
-#   manually:
+# Commit-back step: The "update deployment manifest" step uses a Forgejo PAT
+#   with contents:write scope stored as a repo secret named COMMIT_BACK_PAT.
+#   Note: secret names with the FORGEJO_ prefix are reserved by Forgejo and
+#   rejected at registration time, so we use COMMIT_BACK_PAT instead.
+#   If the secret is absent the step is skipped and the operator updates the
+#   manifest manually:
 #
 #     # After the build completes, note the image digest from the job summary.
 #     # Then update the manifest:
@@ -161,13 +163,13 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
       # ── Step 8 (optional / skippable): Patch deployment manifest ───────────
-      # Requires FORGEJO_PAT secret (Personal Access Token with contents:write).
+      # Requires COMMIT_BACK_PAT secret (Personal Access Token with contents:write).
       # If the secret is absent the step is skipped safely; operator applies
-      # the patch manually (see TODO comment at the top of this file).
-      - name: Patch deployment manifest and push (requires FORGEJO_PAT)
-        if: ${{ secrets.FORGEJO_PAT != '' }}
+      # the patch manually (see comment at the top of this file).
+      - name: Patch deployment manifest and push (requires COMMIT_BACK_PAT)
+        if: ${{ secrets.COMMIT_BACK_PAT != '' }}
         env:
-          FORGEJO_PAT: ${{ secrets.FORGEJO_PAT }}
+          FORGEJO_PAT: ${{ secrets.COMMIT_BACK_PAT }}
         run: |
           SHORT_SHA="${{ steps.tags.outputs.short_sha }}"
           DIGEST="${{ steps.digest.outputs.image_digest }}"
