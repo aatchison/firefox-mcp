@@ -50,7 +50,7 @@ RUN apt-get update && \
 
 # Install supergateway globally (pinned for reproducibility)
 # supergateway wraps any stdio MCP server and exposes SSE + Streamable-HTTP.
-RUN npm install -g supergateway@0.10.5 && npm cache clean --force
+RUN npm install -g supergateway@3.4.3 && npm cache clean --force
 
 WORKDIR /app
 
