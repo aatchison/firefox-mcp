@@ -74,9 +74,14 @@ spec:
             - name: dshm
               mountPath: /dev/shm
 
+          # supergateway exposes a /healthz endpoint (see container logs:
+          # "Health endpoints: /healthz"). The previous probes hit `/`
+          # which returns 404, so kubelet would SIGTERM the container
+          # after 3 failed liveness probes -> CrashLoopBackOff even
+          # though the MCP gateway started fine. Closes Forgejo #102.
           readinessProbe:
             httpGet:
-              path: /
+              path: /healthz
               port: 3000
             initialDelaySeconds: 10
             periodSeconds: 10
@@ -85,7 +90,7 @@ spec:
 
           livenessProbe:
             httpGet:
-              path: /
+              path: /healthz
               port: 3000
             periodSeconds: 30
             timeoutSeconds: 5
@@ -107,11 +112,19 @@ spec:
           # securityContext: gecko/Firefox inside k8s needs no special
           # capabilities.  The image already runs as uid 1001 (nodejs).
           # If your cluster PSP/PSA blocks non-root, set runAsUser: 1001.
+          #
+          # capabilities.drop: [ALL] is also injected by the Kyverno
+          # mutator `mutate-firefox-devtools-pool-securitycontext` but
+          # set explicitly here so the manifest passes the cluster-wide
+          # `drop-all-capabilities` ClusterPolicy without relying on
+          # admission-time mutation order. Closes Forgejo #102.
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: false   # Firefox writes temp profile files
             runAsNonRoot: true
             runAsUser: 1001
+            capabilities:
+              drop: [ALL]
 
       volumes:
         - name: tmp
