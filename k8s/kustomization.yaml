@@ -1,0 +1,24 @@
+# Kustomize entry point for the firefox-mcp deployment.
+#
+# Why this file exists:
+#   The ArgoCD `firefox-mcp` Application in forgejo-experiments uses
+#   argocd-image-updater (chart 1.2.x, CRD-based) to auto-bump the image
+#   when a new semver tag is pushed to the in-cluster registry.
+#   image-updater's write-back-method=argocd patches
+#   `spec.source.kustomize.images` on the Application, which only takes
+#   effect if the source is kustomize. Adding this file flips the App
+#   to kustomize mode (ArgoCD auto-detects from kustomization.yaml).
+#
+# image-updater contract:
+#   - allowTags: regexp:^v\d+\.\d+\.\d+$  (semver only; :latest is ignored)
+#   - On match, image-updater writes a new entry to the App's
+#     spec.source.kustomize.images that overrides the deployment.yaml
+#     image at apply time.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - deployment.yaml
+  - service.yaml
+images:
+  - name: 192.168.122.78:30300/aatchison/firefox-mcp
+    newTag: latest
